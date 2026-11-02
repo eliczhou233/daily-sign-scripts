@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.har
+*.log
+*_record.json
+sign_record.json
+tianjie_risk_http.json
+.env
+.env.*
+.idea/
+.DS_Store
