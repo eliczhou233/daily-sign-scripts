@@ -31,7 +31,7 @@ import hmac
 import hashlib
 import base64
 import urllib.parse
-from datetime import datetime, date
+from datetime import datetime, date, timezone, timedelta
 
 # ============================================================
 # 配置区：空字符串为待填配置，字段来源见 README.md
@@ -490,16 +490,57 @@ def claim_daily_chance():
     log.info("%s", "今日已领取" if result["code"] == "863036" else "领取成功")
 
 
-def do_lottery():
-    body = dict(get_params(), batch_no="")
-    prize = api_request("POST", "/activity/auth/lottery/click", body).get("data")
-    if not isinstance(prize, dict) or not prize.get("prize_name"):
+def format_lottery_result(prize):
+    """未中奖也是一次已完成的抽奖，不能要求它带有奖品名称。"""
+    if not isinstance(prize, dict):
+        raise LotteryError("抽奖响应格式异常，结果未知，请勿直接重试")
+    reward_type = prize.get("reward_type")
+    if not isinstance(reward_type, bool) and reward_type in (0, "0"):
+        return "未中奖（谢谢参与）"
+    text = prize.get("prize_name") or prize.get("reward_name")
+    if not isinstance(text, str) or not text.strip():
         raise LotteryError("抽奖响应缺少奖品信息，结果未知，请勿直接重试")
-    text = prize["prize_name"]
     if prize.get("reward_num") is not None:
         text += f" x{prize['reward_num']}"
     if prize.get("remark"):
         text += f" ({prize['remark']})"
+    return text
+
+
+def find_today_lottery_record():
+    """查询当前活动的抽奖流水，只接受北京时间当天的记录。"""
+    body = dict(get_params(), page_size=50, page_num=1)
+    data = api_request("POST", "/activity/auth/lottery/lottery-record", body).get("data")
+    entries = data.get("list") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise LotteryError("抽奖记录列表格式异常")
+    china_tz = timezone(timedelta(hours=8))
+    today = datetime.now(china_tz).date()
+    matches = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            stamp = int(entry["lottery_time"])
+            if datetime.fromtimestamp(stamp / 1000, china_tz).date() == today:
+                matches.append((stamp, entry))
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+    return max(matches, key=lambda item: item[0])[1] if matches else None
+
+
+def do_lottery():
+    body = dict(get_params(), batch_no="")
+    prize = api_request("POST", "/activity/auth/lottery/click", body).get("data")
+    try:
+        text = format_lottery_result(prize)
+    except LotteryError:
+        # 响应无法解析时仅查询流水，不重复发送 click。
+        entry = find_today_lottery_record()
+        if entry is None:
+            raise LotteryError("抽奖响应异常且未查到今日流水，结果未知，请勿直接重试")
+        text = format_lottery_result(entry)
+        log.info("已通过今日抽奖记录确认执行结果")
     log.info("抽奖结果: %s", text)
     return text
 
@@ -535,7 +576,11 @@ def main(argv=None):
             time.sleep(1)
             prize_info = do_lottery()
         else:
-            log.info("服务端显示每日机会已领取且无剩余机会，今日无需再次抽奖")
+            entry = find_today_lottery_record()
+            if entry is None:
+                raise LotteryError("机会已领取且无剩余机会，但未查到今日抽奖记录，无法确认完成")
+            prize_info = format_lottery_result(entry)
+            log.info("今日已抽奖，无需再次抽奖，结果: %s", prize_info)
         update_record(True, prize_info=prize_info)
         send_dingtalk_summary()
         return 0
