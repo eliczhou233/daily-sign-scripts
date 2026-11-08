@@ -362,7 +362,7 @@ def get_unify_token(channel_token):
 
 
 def get_sign_status(access_token):
-    """抓包证实：1=可签到，2=已签到；其他状态保留平台说明。"""
+    """1=可日常签到，2=已签到，4=日常签到完成、可额外阅读签到。"""
     result = post_json(
         "https://yhrcm.zzb.hzyuhang.cn/smkbusper/talent/1.0.0/getSignFlag",
         platform_headers(), {"accessToken": access_token}, retry_safe=True)
@@ -378,8 +378,10 @@ def get_sign_status(access_token):
 def sign(access_token):
     """先查状态、再提交，最后核验，避免将重复签到误记为失败。"""
     flag, message = get_sign_status(access_token)
-    if flag == "2":
-        log("服务端确认今日已签到，记为成功")
+    if flag in ("2", "4"):
+        log("服务端确认今日日常签到已完成，记为成功")
+        if flag == "4":
+            log("另有可选阅读签到机会，可在余杭人才码中查看指定文章领取")
         return True, "今日已签到"
     if flag != "1":
         return False, message or f"当前不可直接签到（signFlag={flag}）"
@@ -392,15 +394,20 @@ def sign(access_token):
     except (requests.RequestException, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         # 提交超时不代表服务端未处理，先核验，绝不直接重复提交。
         flag, _ = get_sign_status(access_token)
-        if flag == "2":
+        if flag in ("2", "4"):
             log("签到响应异常，但服务端已确认签到成功")
             return True, "已通过服务端状态核验"
         return False, f"签到提交异常，服务端尚未确认成功: {redact(error)}"
 
     flag, _ = get_sign_status(access_token)
-    if flag == "2":
+    if flag in ("2", "4"):
         sign_num = (result.get("response") or {}).get("signNum")
+        if result.get("code") != "PY0000":
+            log("签到接口未返回成功，但服务端确认今日日常签到已完成")
+            return True, "已通过服务端状态核验"
         log(f"签到成功并已核验；本次获得 e 点: {sign_num if sign_num is not None else '未知'}")
+        if flag == "4":
+            log("日常签到已完成，另有可选阅读签到机会")
         return True, sign_num
     if result.get("code") != "PY0000":
         return False, response_error(result)
@@ -458,7 +465,7 @@ def main(notify=True):
         if success:
             log("签到流程执行完成!")
         else:
-            log("签到流程执行失败!")
+            log(f"签到流程执行失败: {result}")
         log("=" * 50)
 
         sign_error = str(result) if not success else None
