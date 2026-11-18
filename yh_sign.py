@@ -185,7 +185,7 @@ def get_monthly_stats():
     return total_days, success_days
 
 
-def update_record(success, timestamp=None, error_msg=None):
+def update_record(success, timestamp=None, error_msg=None, outcome=None, note=None):
     """更新今日签到记录，可选记录成功时间和错误信息"""
     record = load_record()
     today_str = date.today().strftime("%Y-%m-%d")
@@ -207,6 +207,10 @@ def update_record(success, timestamp=None, error_msg=None):
     }
     if error_msg:
         entry["error"] = redact(error_msg)
+    if outcome:
+        entry["outcome"] = outcome
+    if note:
+        entry["note"] = redact(note)
 
     record[year_month][today_str] = entry
     save_record(record)
@@ -243,6 +247,9 @@ def send_dingtalk_summary():
     if status is True:
         today_status = "✅ 成功"
         time_info = f"\n🕒 **打卡时间**: {exec_time}"
+    elif today_data.get("outcome") == "ended":
+        today_status = "⏸ 已结束或达上限，正常跳过"
+        time_info = f"\n📌 **平台说明**: {today_data.get('note', '签到已结束')}"
     elif status is False:
         today_status = "❌ 失败"
         time_info = ""
@@ -362,7 +369,7 @@ def get_unify_token(channel_token):
 
 
 def get_sign_status(access_token):
-    """1=可日常签到，2=已签到，4=日常签到完成、可额外阅读签到。"""
+    """0=不可签，1=可签，2=已签，3=已结束/达上限，4=已签可额外阅读。"""
     result = post_json(
         "https://yhrcm.zzb.hzyuhang.cn/smkbusper/talent/1.0.0/getSignFlag",
         platform_headers(), {"accessToken": access_token}, retry_safe=True)
@@ -378,6 +385,9 @@ def get_sign_status(access_token):
 def sign(access_token):
     """先查状态、再提交，最后核验，避免将重复签到误记为失败。"""
     flag, message = get_sign_status(access_token)
+    if flag == "3":
+        # 活动资格状态不代表今天新增签到，不能计入成功天数。
+        return None, message or "签到已结束或达到活动上限"
     if flag in ("2", "4"):
         log("服务端确认今日日常签到已完成，记为成功")
         if flag == "4":
@@ -400,6 +410,11 @@ def sign(access_token):
         return False, f"签到提交异常，服务端尚未确认成功: {redact(error)}"
 
     flag, _ = get_sign_status(access_token)
+    if flag == "3" and result.get("code") == "PY0000":
+        sign_num = (result.get("response") or {}).get("signNum")
+        if isinstance(sign_num, (int, float)) and not isinstance(sign_num, bool) and sign_num > 0:
+            log(f"本次签到成功，获得 e 点: {sign_num}；签到后已结束或达到活动上限")
+            return True, sign_num
     if flag in ("2", "4"):
         sign_num = (result.get("response") or {}).get("signNum")
         if result.get("code") != "PY0000":
@@ -426,8 +441,8 @@ def main(notify=True):
     # 检查今日是否已执行
     today_status = get_today_status()
     if today_status is not None:
-        if today_status.get("status") is True:
-            log("检测到今日已成功签到，跳过签到请求")
+        if today_status.get("status") is True or today_status.get("outcome") == "ended":
+            log("今日已签到成功或已确认活动结束，跳过签到请求")
             if notify:
                 send_dingtalk_summary()
             return True
@@ -462,17 +477,21 @@ def main(notify=True):
         exec_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         log("=" * 50)
-        if success:
+        if success is None:
+            log(f"正常跳过签到: {result}")
+        elif success:
             log("签到流程执行完成!")
         else:
             log(f"签到流程执行失败: {result}")
         log("=" * 50)
 
-        sign_error = str(result) if not success else None
-        update_record(success, exec_time, error_msg=sign_error)
+        sign_error = str(result) if success is False else None
+        update_record(success, exec_time, error_msg=sign_error,
+                      outcome="ended" if success is None else None,
+                      note=str(result) if success is None else None)
         if notify:
             send_dingtalk_summary()
-        return success
+        return success is not False
 
     except Exception as e:
         log(f"签到过程发生异常: {e}")
