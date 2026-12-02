@@ -61,6 +61,14 @@ python tianjie_sign.py --har /path/to/longfor-sign.har
 
 `--har` 自动加载登录 token、Cookie、活动号及相关请求头。若要以后不带 `--har` 运行，agent 需把自己的值填入上表配置区。`--token`、`--cookie`、`--risk-token` 可覆盖本次运行的对应字段。
 
+**风控验证与参数优先级：** `8040012`、`8040016` 是 APP 会弹出验证的风控码，即使提示“网络故障”，也不应按普通连接故障反复重试。先在龙湖 APP 签到页自行完成验证，再导出成功签到 HAR 并用 `--har` 加载。登录 token、设备风控 token、验证码 token 是不同字段；新 HAR 的整组参数不会再被旧设备采集配置覆盖。验证码 token 属于当次验证，可能短期有效或一次性使用，不要把它设为长期默认值。
+
+`--captcha-token` 可以临时传入自己刚完成验证后的 `X-LF-DXRisk-Captcha-Token`，需要与同次风险参数匹配，优先使用完整 `--har`；`--no-notify` 可关闭本次钉钉通知，正常运行仍会签到和写记录。例如：
+
+```bash
+python tianjie_sign.py --har /path/to/verified-sign.har --no-notify
+```
+
 **可选：纯 HTTP 刷新风控 token。** 在完整抓包中定位：
 
 ```text
@@ -74,7 +82,7 @@ python tianjie_sign.py --import-risk-har /path/to/full.har
 python tianjie_sign.py --refresh-risk
 ```
 
-第一条命令仅生成本机 `tianjie_risk_http.json`；第二条仅测试获取 token，均不签到、不通知。该配置文件保存设备采集报文，不包含模板账号的值，必须由每位使用者自行导入。存在此文件时，脚本在未签到且未显式指定 `--risk-token` 的情况下，会在打卡前通过 HTTP 取得新 token。
+第一条命令仅生成本机 `tianjie_risk_http.json`；第二条仅测试获取 token，均不签到、不通知。该配置文件保存设备采集报文，不包含模板账号的值，必须由每位使用者自行导入。仅保存此文件不会自动替换正常签到的 APP 风控参数。必须显式指定 `--http-risk` 才会在打卡前通过 HTTP 取得并替换 token；如果同时使用 `--har`、`--risk-token` 或 `--captcha-token`，则优先保留这组显式参数，不调用 HTTP 刷新。
 
 此功能复用抓包中的采集报文，**没有重新实现 `Param` 的生成算法**。已验证的范围是可取得新 token；报文长期有效期、不同设备适用性以及下一天实际领取奖励仍需使用者验证。若刷新被拒绝，脚本报错停止。不要据此承诺“永不过期”，也不要把此功能视为已经适配幸运转盘。验证码风控和业务风控可能使用不同配置，不能直接混用。
 

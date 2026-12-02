@@ -10,9 +10,12 @@
     python tianjie_sign.py --import-risk-har /path/full.har  # 一次性保存 HTTP 刷新请求
     python tianjie_sign.py --refresh-risk    # 仅测试 HTTP 获取新风控 token
 
-801810「活动太火爆」可能与风控参数有关；不能仅靠修改登录 TOKEN 解决。
+8040012/8040016 是 APP 会弹出验证的风控码，不能作为普通网络故障重试。
+遇到此状态，先在 APP 完成验证，再使用 --har 加载同一次成功签到的完整参数。
 --check-only 只查询服务端，不修改签到记录，也不发送通知。
 HTTP 刷新复用一次采集报文，已验证能取得新 token；报文长期有效期尚未验证。
+正常签到使用配置中的 APP 风控参数；--http-risk 才会启用实验性的 HTTP token 替换。
+验证码 token 只属于当次验证，不应作为长期默认配置反复使用。
 """
 
 import argparse
@@ -61,19 +64,13 @@ DEFAULT_HEADERS = {
     "Sec-Fetch-Dest": "empty",
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-site",
-    "User-Agent": (
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4_1 like Mac OS X) "
-        "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 "
-        "&MAIAWebKit_iOS_com.longfor.supera_1.29.0_202609071056_Default_3.3.1.0"
-    ),
-    # 以下字段与 token 联动，通常 token 改变时它们也需要同步更新
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 &MAIAWebKit_iOS_com.longfor.supera_1.31.1_202611201055_Default_3.3.1.0",
     "X-LF-Bu-Code": "L00602",
     "X-LF-Channel": "L0",
     "X-GAIA-API-KEY": "",
-    # 风控参数来自本次成功签到抓包；可能失效，届时用 --har 加载新抓包。
     "X-LF-DXRisk-Captcha-Token": "undefined",
     "X-LF-DXRisk-Source": "2",
-    "X-LF-DXRisk-Token": "",
+    "X-LF-DXRisk-Token": ""
 }
 
 BODY = json.dumps({"activity_no": ACTIVITY_NO}).encode("utf-8")
@@ -392,7 +389,7 @@ def refresh_risk_token(config_path=None):
     token = result.get("data")
     if result.get("status") != 2 or not isinstance(token, str) or len(token) != 40:
         raise RuntimeError(f"HTTP 风控刷新失败: status={result.get('status')}, msg={result.get('msg')}")
-    log.info("HTTP 风控刷新成功，取得 %s 位 token（值不输出）", len(token))
+    log.info("设备采集接口取得 %s 位 token（值不输出）；签到接口是否接受仍需校验", len(token))
     return token
 
 
@@ -413,9 +410,19 @@ def _request(url: str, headers: dict, body: bytes, attempts=1) -> dict:
             time.sleep(attempt + 1)
 
 
+def api_error_message(result):
+    code = str(result.get("code", ""))
+    message = result.get("message") or "未知错误"
+    if code in ("8040012", "8040016"):
+        return (f"code={code}: APP 风控验证未通过（接口提示：{message}）。"
+                "请在龙湖 APP 会员签到页完成验证，再用 --har 导入该次成功签到抓包；"
+                "普通网络重试或仅刷新设备 token 无法证明验证已通过")
+    return f"code={code}: {message}"
+
+
 def _require_success(result):
     if result.get("code") != "0000":
-        raise RuntimeError(f"接口失败 code={result.get('code')}: {result.get('message') or '未知错误'}")
+        raise RuntimeError(f"接口失败 {api_error_message(result)}")
 
 
 def _reward_text(rewards):
@@ -473,7 +480,7 @@ def do_clock(headers: dict) -> tuple:
     code = result.get("code")
     reward_text = ""
     if code != "0000":
-        log.warning(f"签到返回异常: code={code}, msg={result.get('message')}")
+        log.warning("签到返回异常: %s", api_error_message(result))
     else:
         data = result.get("data", {})
         is_popup = data.get("is_popup", 0)
@@ -512,10 +519,17 @@ def main():
         help="X-LF-DXRisk-Token 值（如风控拦截则需从新抓包获取）",
     )
     parser.add_argument("--har", help="从成功签到 HAR 加载登录、Cookie、风控与活动参数")
+    parser.add_argument("--captcha-token", help="手动验证后获得的 X-LF-DXRisk-Captcha-Token；需与同次风险参数匹配，优先使用 --har")
+    parser.add_argument("--no-notify", action="store_true", help="不发送钉钉通知；正常运行仍会签到和写记录")
+    parser.add_argument("--http-risk", action="store_true", help="实验选项：使用本地设备采集报文获取并替换风控 token，不代表能完成 APP 验证")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--import-risk-har", metavar="PATH", help="一次性保存 HAR 中的 HTTP 风控刷新请求后退出")
     operation.add_argument("--refresh-risk", action="store_true", help="仅测试 HTTP 刷新风控 token，不签到、不通知")
     args = parser.parse_args()
+
+    def notify():
+        if not args.no_notify:
+            send_dingtalk_summary()
 
     if args.import_risk_har or args.refresh_risk:
         try:
@@ -540,13 +554,18 @@ def main():
         return 1
     if (not args.check_only and not args.risk_token
             and not DEFAULT_HEADERS.get("X-LF-DXRisk-Token")
-            and not os.path.exists(RISK_HTTP_CONFIG_FILE)):
-        log.error("请配置风控 token，或先用 --import-risk-har 导入自己的采集请求")
+            and not (args.http_risk and os.path.exists(RISK_HTTP_CONFIG_FILE))):
+        log.error("请配置自己的 APP 风控 token 或使用 --har；HTTP 刷新需显式指定 --http-risk")
         return 1
 
     headers = _build_headers(args.token, args.cookie)
     if args.risk_token:
         headers["X-LF-DXRisk-Token"] = args.risk_token
+    if args.captcha_token is not None:
+        if args.captcha_token:
+            headers["X-LF-DXRisk-Captcha-Token"] = args.captcha_token
+        else:
+            headers.pop("X-LF-DXRisk-Captcha-Token", None)
 
     try:
         result = check_sign_status(headers)
@@ -561,11 +580,13 @@ def main():
             update_record(True, reward_info=_reward_text(
                 (result.get("data") or {}).get("day_received_rewards", [])))
             log.info("服务端确认今日已签，跳过打卡")
-            send_dingtalk_summary()
+            notify()
             return 0
 
-        # 显式 --risk-token 优先；存在本地采集配置时，每次未签到执行前刷新。
-        if not args.risk_token and os.path.exists(RISK_HTTP_CONFIG_FILE):
+        # HAR 的风险 token、验证码 token、来源和设备头属于同一上下文。
+        # 本地旧采集配置不得覆盖用户刚导入的成功签到参数。
+        if (args.http_risk and not args.risk_token and not args.har
+                and args.captcha_token is None):
             headers["X-LF-DXRisk-Token"] = refresh_risk_token()
 
         time.sleep(1)
@@ -592,12 +613,12 @@ def main():
                 raise RuntimeError("签到接口返回成功，但服务端日历仍未签，不能记录为成功")
 
         if not success:
-            error_msg = f"code={result.get('code')}: {result.get('message') or '未知错误'}"
-            log.warning("签到失败: %s（取得新风控 token 不代表服务端必定允许签到）", error_msg)
+            error_msg = api_error_message(result)
+            log.warning("签到失败: %s", error_msg)
             update_record(False, exec_time, error_msg=error_msg)
         else:
             update_record(True, exec_time, reward_info=reward_text)
-        send_dingtalk_summary()
+        notify()
         return 0 if success else 1
 
     except Exception as e:
@@ -606,7 +627,7 @@ def main():
         print(error_detail)
         if not args.check_only:
             update_record(False, error_msg=_short_error(e))
-            send_dingtalk_summary()
+            notify()
         return 1
 
 
