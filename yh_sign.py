@@ -47,12 +47,17 @@ COMMON_HEADERS = {
     "Accept": "*/*",
     "Accept-Language": "zh-CN,zh-Hans;q=0.9",
     "Accept-Encoding": "gzip, deflate",
-    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 smkH5ContainerSDK/2.1.2 smkVersion/6.8.4",
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 smkH5ContainerSDK/2.1.2 smkVersion/6.8.4",
     "Connection": "keep-alive",
 }
 SESSION = requests.Session()
 REQUEST_TIMEOUT = (8, 20)
 CURL_HOSTS = set()
+# 2026-12 实测：同一换取凭证请求，Python 返回 405，系统 curl 正常。
+# 定时任务的旧 Python TLS 栈也会导致钉钉握手失败，优先使用系统 curl。
+PREFERRED_CURL_HOSTS = frozenset({
+    "open.iconntech.com", "yhrcm.zzb.hzyuhang.cn", "oapi.dingtalk.com",
+})
 
 
 def redact(message):
@@ -66,18 +71,20 @@ def redact(message):
 
 
 def curl_post_json(url, headers, payload):
-    """Python TLS 栈持续断连时使用系统 curl，保持 HTTPS 证书校验。"""
+    """用系统 curl 发送一次请求，保持证书校验，不自动重放提交。"""
     curl = shutil.which("curl")
     if not curl:
         raise RuntimeError("Python 网络请求失败，且未找到备用 curl")
-    command = [curl, "--silent", "--show-error", "--compressed",
+    command = [curl, "--disable", "--silent", "--show-error", "--compressed",
                "--connect-timeout", "8", "--max-time", "30",
-               "--write-out", "\n%{http_code}"]
+               "--write-out", "\n%{http_code}", "--config", "-"]
+    # URL 中的钉钉凭证、请求头和正文全部经 stdin 传递，避免泄露到进程列表。
+    quote = lambda value: json.dumps(value, ensure_ascii=False)
+    config = [f"url = {quote(url)}"]
     for key, value in headers.items():
-        command.extend(["--header", f"{key}: {value}"])
-    # 请求体经 stdin 传递，避免 Token 出现在进程命令行。
-    command.extend(["--data-binary", "@-", url])
-    result = subprocess.run(command, input=json.dumps(payload), text=True,
+        config.append(f"header = {quote(f'{key}: {value}')}")
+    config.append(f"data-binary = {quote(json.dumps(payload, ensure_ascii=False))}")
+    result = subprocess.run(command, input="\n".join(config) + "\n", encoding="utf-8",
                             capture_output=True, timeout=35)
     if result.returncode:
         raise RuntimeError(f"curl 请求失败（退出码 {result.returncode}）: {redact(result.stderr.strip())}")
@@ -92,8 +99,8 @@ def curl_post_json(url, headers, payload):
 
 def post_json(url, headers, payload, retry_safe=False):
     """仅对查询/换取凭证重试；签到提交和通知禁止盲目重放。"""
-    host = urllib.parse.urlsplit(url).netloc
-    if host in CURL_HOSTS:
+    host = urllib.parse.urlsplit(url).hostname
+    if host in CURL_HOSTS or (host in PREFERRED_CURL_HOSTS and shutil.which("curl")):
         return curl_post_json(url, headers, payload)
     attempts = 3 if retry_safe else 1
     for attempt in range(attempts):

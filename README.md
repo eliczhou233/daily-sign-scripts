@@ -24,7 +24,7 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Windows 激活命令为 `.venv\Scripts\activate`。`tianjie_sign.py` 仅依赖 Python 标准库；另外两个脚本需要 `requests`。龙湖签到和余杭脚本在 Python 连接连续失败时可使用系统 `curl`，不会关闭证书验证。需要备用通道时，确保执行脚本的环境中 `curl --version` 可用；macOS 通常已提供，定时任务的 PATH 也应包含其所在目录。
+Windows 激活命令为 `.venv\Scripts\activate`。`tianjie_sign.py` 仅依赖 Python 标准库；另外两个脚本需要 `requests`。龙湖签到在 Python 连接连续失败时可使用系统 `curl`；余杭脚本对换取凭证、人才平台和钉钉请求优先使用系统 `curl`，均保留证书验证。确保执行脚本的环境中 `curl --version` 可用；macOS 通常已提供，定时任务的 PATH 也应包含其所在目录。余杭脚本找不到 `curl` 时仍可尝试 Python 请求，具体连接行为见 2.4。
 
 直接编辑各脚本顶部的配置区即可；它们目前**不会自动读取 `.env`**。配置后的脚本仅在本机保存。三个脚本互不导入；不要把龙湖 token 填入余杭脚本，也不要把登录 token 填到风控字段。
 
@@ -152,6 +152,12 @@ getSignFlag / sign：请求体 {accessToken: 上一步 unifyToken}
 ```
 
 这里渠道 token 位于 changeToken 响应 JSON 的顶层 `data`；平台 token 位于 getUnifyToken 响应的 `response.unifyToken`。`getUnifyToken` 路径为 `/smkbusper/front/app/home/getUnifyToken`；签到状态／提交路径分别为 `/smkbusper/talent/1.0.0/getSignFlag` 和 `/smkbusper/talent/1.0.0/sign`，域名均为 `yhrcm.zzb.hzyuhang.cn`。
+
+**请求通道更新（2026-12-18）：** 系统 `curl` 可用时，`PREFERRED_CURL_HOSTS` 中的 `open.iconntech.com`、`yhrcm.zzb.hzyuhang.cn`、`oapi.dingtalk.com` 直接使用 `curl`，处理本机 Python 请求出现 HTTP 405 或 TLS 握手失败的情况。无需增加或重新抓取配置字段，`TOKEN`、`APP_ID` 及可选的钉钉密钥仍按上表填写；不要为修复连接而更换 token 的来源。agent 配置定时任务时应在相同执行环境确认 `curl --version` 可用。
+
+没有 `curl` 时，脚本先尝试 Python `requests`；只有换取凭证和状态查询等允许重试的请求会在连接错误／超时时最多尝试三次，随后尝试 `curl`，仍不可用则明确报错。签到提交和通知只发送一次；`curl` 请求失败后也不会切回 Python 重放。签到提交异常后仍查询服务端状态确认结果。
+
+`curl` 的请求 URL、请求头及 JSON 正文全部通过标准输入传入，包括钉钉 URL 中的 `access_token` 和签名，不出现在子进程命令行参数中；保持证书校验，并通过 `--disable` 忽略默认 `.curlrc`。日志会遮盖已配置的登录 token 和钉钉凭证。发布副本中的 `TOKEN`、`APP_ID`、钉钉密钥和自定义日志路径均留空，本机配置后不要直接提交该私人副本。
 
 ```bash
 python yh_sign.py --no-notify
