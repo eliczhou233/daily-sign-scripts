@@ -6,7 +6,7 @@
 
 准备：使用 Stream、Charles 或同类工具，按工具说明完成 HTTPS 抓包设置，确认能查看目标请求的 Headers 和 JSON 内容，再清空旧记录。
 
-- **龙湖签到**：开启抓包 → 完全退出并重新打开龙湖 APP → 登录自己的账号 → 进入会员页 → 打开签到入口 → 等待页面加载完成 → 点击签到一次 → 等待成功提示或今日已签状态 → 停止抓包 → 导出 HAR。
+- **龙湖签到**：开启抓包 → 完全退出并重新打开龙湖 APP → 登录自己的账号 → 进入会员页 → 打开签到入口 → 等待页面加载完成 → 点击签到 → 若出现图形验证，在 APP 内完成并按页面提示继续签到 → 等待成功提示或今日已签状态 → 停止抓包 → 导出 HAR。
 - **龙湖每日幸运转转**：开启抓包 → 重新打开龙湖 APP → 进入会员页 → 点击“幸运转盘／每日幸运转转”入口 → 等待转盘加载完成 → 有免费机会时按 APP 提示领取并抽一次 → 等待结果显示 → 停止抓包 → 导出 HAR。当天已无机会时，改在下次有机会时补充成功抽奖请求。
 - **余杭人才签到**：开启抓包 → 重新打开杭州市民卡 APP → 登录自己的账号 → 打开余杭人才码／人才卡入口（以 APP 实际名称为准）→ 等待页面加载完成 → 点击每日签到一次 → 等待签到结果 → 停止抓包 → 导出 HAR。若没有捕获到 `changeToken`，退出人才页面后从 APP 入口重新进入并补抓。
 
@@ -24,7 +24,7 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Windows 激活命令为 `.venv\Scripts\activate`。`tianjie_sign.py` 仅依赖标准库；另外两个脚本需要 `requests`。余杭脚本在 Python TLS 连续失败时可使用系统 `curl`，不会关闭证书验证。
+Windows 激活命令为 `.venv\Scripts\activate`。`tianjie_sign.py` 仅依赖 Python 标准库；另外两个脚本需要 `requests`。龙湖签到和余杭脚本在 Python 连接连续失败时可使用系统 `curl`，不会关闭证书验证。需要备用通道时，确保执行脚本的环境中 `curl --version` 可用；macOS 通常已提供，定时任务的 PATH 也应包含其所在目录。
 
 直接编辑各脚本顶部的配置区即可；它们目前**不会自动读取 `.env`**。配置后的脚本仅在本机保存。三个脚本互不导入；不要把龙湖 token 填入余杭脚本，也不要把登录 token 填到风控字段。
 
@@ -49,7 +49,7 @@ Windows 激活命令为 `.venv\Scripts\activate`。`tianjie_sign.py` 仅依赖�
 | `DEFAULT_HEADERS["X-GAIA-API-KEY"]` | 同一请求头 `X-GAIA-API-KEY` | 必填；这是接口客户端标识，不是用户 token。 |
 | `DEFAULT_HEADERS["X-LF-DXRisk-Token"]` | `clock` 请求头同名字段 | 独立的风控 token；与登录 token 分开配置。 |
 | `X-LF-DXRisk-Source` | 同一请求头同名字段 | 与采集环境一致；不要把样例中的 `2` 当成通用值。 |
-| `X-LF-DXRisk-Captcha-Token` | 同一请求头同名字段 | 按原请求填写；缺失或 `undefined` 不代表需要自行生成验证码值。 |
+| `X-LF-DXRisk-Captcha-Token` | 图形验证后成功 `clock` 请求头同名字段 | 与设备风控 token 不同；按同次成功请求临时导入。模板默认 `undefined`，不要把真实验证码 token 固定为长期配置。 |
 | `X-LF-Bu-Code`、`X-LF-Channel`、`User-Agent`、`Origin`、`Referer` | 同一成功请求头 | 模板有示例，按实际 APP／设备版本核对同步。 |
 
 **临时从 HAR 加载（仅本次生效，不写回顶部常量）：**
@@ -59,15 +59,21 @@ python tianjie_sign.py --har /path/to/longfor-sign.har --check-only
 python tianjie_sign.py --har /path/to/longfor-sign.har
 ```
 
-`--har` 自动加载登录 token、Cookie、活动号及相关请求头。若要以后不带 `--har` 运行，agent 需把自己的值填入上表配置区。`--token`、`--cookie`、`--risk-token` 可覆盖本次运行的对应字段。
+`--har` 自动加载登录 token、Cookie、活动号、设备／业务请求头、`Origin`、`Referer` 和验证码 token，全部取自同一条成功签到请求。若要以后不带 `--har` 运行，agent 需把自己的长期配置值填入上表配置区，验证码 token 保持临时导入。`--token`、`--cookie`、`--risk-token` 可覆盖本次运行的对应字段。
 
 **风控验证与参数优先级：** `8040012`、`8040016` 是 APP 会弹出验证的风控码，即使提示“网络故障”，也不应按普通连接故障反复重试。先在龙湖 APP 签到页自行完成验证，再导出成功签到 HAR 并用 `--har` 加载。登录 token、设备风控 token、验证码 token 是不同字段；新 HAR 的整组参数不会再被旧设备采集配置覆盖。验证码 token 属于当次验证，可能短期有效或一次性使用，不要把它设为长期默认值。
+
+**图形验证的抓包对应关系（2026-12-18 更新）：** 验证服务请求可见 `POST https://ly-ver.longhu.net/api/v1`，但配置时应取验证后成功 `clock` 请求头中的 `X-LF-DXRisk-Captcha-Token`，不能直接把验证服务响应或设备采集接口的 `data` 填入该字段。此次核验中，验证前 `clock` 返回 `8040012`，验证后返回 `0000`，两次请求只有验证码 token 不同。脚本不自动完成图形验证；仅刷新设备 token 不能替代 APP 内的验证。返回 `801810`（“活动太火爆了”）时也会提示核对当前活动与整组风控参数，该错误码本身不足以确定一定需要图形验证。
 
 `--captcha-token` 可以临时传入自己刚完成验证后的 `X-LF-DXRisk-Captcha-Token`，需要与同次风险参数匹配，优先使用完整 `--har`；`--no-notify` 可关闭本次钉钉通知，正常运行仍会签到和写记录。例如：
 
 ```bash
 python tianjie_sign.py --har /path/to/verified-sign.har --no-notify
 ```
+
+**连接恢复与结果核验：** 页面状态查询使用 Python 连接，连接中断时最多尝试三次；全部失败后，使用系统 `curl` 再查询一次。备用查询成功后，本次进程内该主机后续请求使用 `curl`。备用通道保留 HTTPS 证书校验，凭证通过标准输入传入，不放入子进程命令行参数；无需新增账号配置。
+
+签到提交只发送一次；提交连接中断后查询服务端日历确认，不自动重发。`clock` 返回 `0000` 后仍核对服务器当天日历，未确认已签不会记录成功。如果已在 APP 手动签到，正常运行会同步本地记录并跳过签到提交。`--check-only` 只查询，不更新本地记录；如需同步手动签到结果并关闭通知，运行 `python tianjie_sign.py --har /path/to/verified-sign.har --no-notify`。真实账号已填好长期配置时可省略 `--har`。
 
 **可选：纯 HTTP 刷新风控 token。** 在完整抓包中定位：
 

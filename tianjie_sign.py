@@ -16,6 +16,8 @@
 HTTP 刷新复用一次采集报文，已验证能取得新 token；报文长期有效期尚未验证。
 正常签到使用配置中的 APP 风控参数；--http-risk 才会启用实验性的 HTTP token 替换。
 验证码 token 只属于当次验证，不应作为长期默认配置反复使用。
+查询连续发生连接中断时，自动尝试系统 curl，并为本次运行选择可用的连接方式。
+签到提交只发送一次；连接中断后查询服务端日历确认结果。
 """
 
 import argparse
@@ -34,6 +36,8 @@ import os
 import traceback
 import gzip
 import zlib
+import shutil
+import subprocess
 from datetime import timezone, timedelta
 
 # ────────────────────────── 配置区 ──────────────────────────
@@ -64,7 +68,7 @@ DEFAULT_HEADERS = {
     "Sec-Fetch-Dest": "empty",
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-site",
-    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 &MAIAWebKit_iOS_com.longfor.supera_1.31.1_202611201055_Default_3.3.1.0",
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 &MAIAWebKit_iOS_com.longfor.supera_1.31.2_202611261624_Default_3.3.1.0",
     "X-LF-Bu-Code": "L00602",
     "X-LF-Channel": "L0",
     "X-GAIA-API-KEY": "",
@@ -97,6 +101,7 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger(__name__)
+CURL_HOSTS = set()
 
 
 # ────────────────────────── 签到记录 ──────────────────────────
@@ -310,7 +315,8 @@ def load_har_config(path):
     TOKEN, COOKIE, ACTIVITY_NO = token, headers.get("cookie", ""), activity
     BODY = json.dumps({"activity_no": activity}).encode("utf-8")
     for name in ("User-Agent", "X-LF-Bu-Code", "X-LF-Channel", "X-GAIA-API-KEY",
-                 "X-LF-DXRisk-Captcha-Token", "X-LF-DXRisk-Source", "X-LF-DXRisk-Token"):
+                 "X-LF-DXRisk-Captcha-Token", "X-LF-DXRisk-Source", "X-LF-DXRisk-Token",
+                 "Origin", "Referer"):
         DEFAULT_HEADERS.pop(name, None)
         if name.lower() in headers:
             DEFAULT_HEADERS[name] = headers[name.lower()]
@@ -393,8 +399,43 @@ def refresh_risk_token(config_path=None):
     return token
 
 
+def _curl_request(url: str, headers: dict, body: bytes) -> dict:
+    """用系统 TLS 栈发一次请求，凭证和请求体均经 stdin 传入。"""
+    curl = shutil.which("curl")
+    if not curl:
+        raise urllib.error.URLError("Python 连接失败，且系统没有可用的 curl")
+    config = ["url = " + json.dumps(url), 'request = "POST"']
+    for key, value in headers.items():
+        if any(c in str(key) + str(value) for c in "\r\n"):
+            raise ValueError("请求头不能包含换行符")
+        config.append("header = " + json.dumps(f"{key}: {value}", ensure_ascii=False))
+    config.append("data = " + json.dumps(body.decode("utf-8"), ensure_ascii=False))
+    command = [curl, "--silent", "--show-error", "--compressed", "--connect-timeout", "8",
+               "--max-time", "25", "--config", "-", "--write-out", "\n%{http_code}"]
+    try:
+        response = subprocess.run(command, input="\n".join(config) + "\n", text=True,
+                                  capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as error:
+        raise urllib.error.URLError("curl 请求超时，提交结果需查询确认") from error
+    if response.returncode:
+        # stderr 可能包含 URL/凭证，不原样打印。
+        raise urllib.error.URLError(f"curl 连接失败（退出码 {response.returncode}）")
+    raw, separator, status = response.stdout.rpartition("\n")
+    if not separator or not status.isdigit():
+        raise ValueError("curl 响应缺少 HTTP 状态")
+    if not 200 <= int(status) < 300:
+        raise urllib.error.HTTPError(url, int(status), "curl HTTP 请求失败", {}, None)
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("接口返回的 JSON 不是对象")
+    return result
+
+
 def _request(url: str, headers: dict, body: bytes, attempts=1) -> dict:
     """只对调用方确认可重试的查询重试；签到写请求默认仅发送一次。"""
+    host = urllib.parse.urlsplit(url).netloc
+    if host in CURL_HOSTS:
+        return _curl_request(url, headers, body)
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     for attempt in range(attempts):
         try:
@@ -405,6 +446,11 @@ def _request(url: str, headers: dict, body: bytes, attempts=1) -> dict:
             raise
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             if attempt + 1 == attempts:
+                if attempts > 1:
+                    log.warning("Python 查询连接连续失败，尝试系统 curl（保持证书校验）")
+                    result = _curl_request(url, headers, body)
+                    CURL_HOSTS.add(host)
+                    return result
                 raise
             log.warning("查询连接中断，稍后重试 (%s/%s): %s", attempt + 1, attempts, _short_error(e))
             time.sleep(attempt + 1)
@@ -417,6 +463,9 @@ def api_error_message(result):
         return (f"code={code}: APP 风控验证未通过（接口提示：{message}）。"
                 "请在龙湖 APP 会员签到页完成验证，再用 --har 导入该次成功签到抓包；"
                 "普通网络重试或仅刷新设备 token 无法证明验证已通过")
+    if code == "801810":
+        return (f"code={code}: {message}。请核对 APP 当前活动与风控参数，"
+                "在 APP 中完成可能出现的图形验证后，用 --har 加载新的成功签到抓包")
     return f"code={code}: {message}"
 
 
